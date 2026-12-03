@@ -6,14 +6,18 @@
 // On screen the car points UP, so:  screen_x = cx - y*scale,  screen_y = cy - x*scale
 //
 // On top of the scan it draws what the cone pipeline sees (same axes, x forward, y left):
-//   - /cones/blue, /cones/yellow (yolo_node): positions relative to the camera
-//   - /waypoints (delaunay_node): relative to base_link, CAMERA_OFFSET behind the camera
-// In the simulator the camera and the LiDAR sit at the same x on the car; on the real
-// car the difference is a few cm, fine for a visual check.
+//   - /cones/blue, /cones/yellow (yolo_node, camera pipeline): relative to the camera
+//   - /cones/left, /cones/right (lidar_cone_node, LiDAR pipeline): relative to base_link,
+//     drawn as blue (left row) and yellow (right row)
+//   - /waypoints (delaunay_node): relative to base_link
+// The panel origin is the sensor (camera / LiDAR, SENSOR_OFFSET ahead of base_link), so
+// everything published in base_link is shifted back by SENSOR_OFFSET. The frame comes from
+// each message's header.frame_id. In the simulator the camera and the LiDAR sit at the same
+// x on the car; on the real car the difference is a few cm, fine for a visual check.
 
 import { fitCanvas, cssVar, drawCar } from './utils.js';
 
-const CAMERA_OFFSET = 0.37;   // camera ahead of base_link [m] (planning_params.yaml)
+const SENSOR_OFFSET = 0.37;   // camera / LiDAR ahead of base_link [m] (planning_params.yaml)
 const STALE_MS = 1000;        // detections older than this are not drawn
 const CONE_RADIUS = 0.117;    // [m], drawn at least 4 px
 
@@ -22,8 +26,13 @@ export function createLidarPanel(canvas, infoEl) {
   let lastScan = null;
   // latest PoseArray points per layer: {pts: [[x, y], ...], at: ms}
   const layers = { blue: null, yellow: null, waypoints: null };
+  let coneSource = '';    // 'LiDAR' when the rows come from lidar_cone_node
 
-  const points = (msg) => (msg.poses || []).map((p) => [p.position.x, p.position.y]);
+  // PoseArray -> [[x, y], ...] in the panel's frame (origin at the sensor)
+  const points = (msg) => {
+    const dx = msg.header && msg.header.frame_id === 'base_link' ? SENSOR_OFFSET : 0;
+    return (msg.poses || []).map((p) => [p.position.x - dx, p.position.y]);
+  };
   const fresh = (layer) => layer && performance.now() - layer.at < STALE_MS;
 
   canvas.addEventListener('wheel', (e) => {
@@ -81,14 +90,14 @@ export function createLidarPanel(canvas, infoEl) {
       ctx.setLineDash([]);
     }
 
-    // Planned path: car -> waypoints (shifted from base_link to the camera/LiDAR origin)
+    // Planned path: car -> waypoints (already shifted to the sensor origin by points())
     if (fresh(layers.waypoints) && layers.waypoints.pts.length) {
       ctx.strokeStyle = cssVar('--path');
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       for (const [x, y] of layers.waypoints.pts) {
-        ctx.lineTo(cx - y * scale, cy - (x - CAMERA_OFFSET) * scale);
+        ctx.lineTo(cx - y * scale, cy - x * scale);
       }
       ctx.stroke();
       ctx.lineWidth = 1;
@@ -109,7 +118,9 @@ export function createLidarPanel(canvas, infoEl) {
     drawCar(ctx, cx, cy, -Math.PI / 2, 10, cssVar('--car'));
 
     const n = (layer) => (fresh(layer) ? layer.pts.length : 0);
-    const cones = `cones ${n(layers.blue)} blue / ${n(layers.yellow)} yellow`;
+    const cones = coneSource === 'LiDAR'
+      ? `cones ${n(layers.blue)} left / ${n(layers.yellow)} right (LiDAR)`
+      : `cones ${n(layers.blue)} blue / ${n(layers.yellow)} yellow`;
     const beams = scan
       ? `${scan.ranges.filter((v) => v !== null && Number.isFinite(v)).length}/${scan.ranges.length} beams · `
         + `closest ${Number.isFinite(closest.r) ? closest.r.toFixed(2) + ' m' : '—'}`
@@ -128,8 +139,9 @@ export function createLidarPanel(canvas, infoEl) {
       lastScan = scan;
       draw();
     },
-    updateCones(color, msg) {
+    updateCones(color, msg, source = '') {
       layers[color] = { pts: points(msg), at: performance.now() };
+      coneSource = source;
       if (!lastScan) draw();
     },
     updateWaypoints(msg) {
